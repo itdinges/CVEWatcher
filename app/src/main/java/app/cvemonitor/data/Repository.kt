@@ -10,22 +10,38 @@ import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.Instant
 
-class Repository(private val context: Context, private val db: AppDb, private val api: Api = Api()) {
+class Repository(
+    private val context: Context,
+    private val db: AppDb,
+    private val api: Api = Api(),
+    private val feedClient: FeedClient = FeedClient(),
+) {
     private val dao = db.dao()
 
     val cves = dao.observeCves()
     val terms = dao.observeTerms()
+    val advisories = dao.observeAdvisories()
+    val feeds = dao.observeFeeds()
 
     suspend fun addTerm(term: String) = dao.addTerm(WatchTerm(term.trim()))
     suspend fun removeTerm(term: String) = dao.removeTerm(term)
+    suspend fun addFeed(url: String) {
+        val clean = url.trim()
+        val name = runCatching { java.net.URI(clean).host?.removePrefix("www.") }.getOrNull() ?: clean
+        dao.addFeed(Feed(clean, name))
+    }
+    suspend fun removeFeed(url: String) = dao.removeFeed(url)
 
-    /** Haalt de laatste dagen op, ruimt oude data op en geeft het aantal nieuwe CVE's terug. */
+    /** Haalt de laatste dagen op, ruimt oude data op en geeft het aantal nieuwe items terug. */
     suspend fun refresh(notify: Boolean): Int = withContext(Dispatchers.IO) {
         val since = Instant.now().minus(Duration.ofDays(FETCH_DAYS))
         val errors = mutableListOf<Throwable>()
         val nvd = runCatching { api.nvd(since) }.getOrElse { errors += it; emptyList() }
         val kev = runCatching { api.kev(since) }.getOrElse { errors += it; emptyList() }
-        if (errors.size == 2) throw errors.first()
+        val feedItems = dao.feeds().flatMap { feed ->
+            runCatching { feedClient.fetch(feed) }.getOrElse { errors += it; emptyList() }
+        }.filter { it.published >= since.toEpochMilli() }.distinctBy { it.link }
+        if (nvd.isEmpty() && kev.isEmpty() && feedItems.isEmpty() && errors.isNotEmpty()) throw errors.first()
 
         val merged = LinkedHashMap<String, Cve>()
         nvd.forEach { merged[it.id] = it }
@@ -46,22 +62,31 @@ class Repository(private val context: Context, private val db: AppDb, private va
             )
         }
         dao.upsertAll(final)
-        dao.deleteOlderThan(Instant.now().minus(Duration.ofDays(RETAIN_DAYS)).toEpochMilli())
+        val knownLinks = feedItems.map { it.link }.chunked(500).flatMap { dao.existingLinks(it) }.toSet()
+        dao.upsertAdvisories(feedItems)
+        val cutoff = Instant.now().minus(Duration.ofDays(RETAIN_DAYS)).toEpochMilli()
+        dao.deleteOlderThan(cutoff)
+        dao.deleteAdvisoriesOlderThan(cutoff)
 
         val fresh = final.filter { it.id !in existing }
-        if (notify) notifyFor(fresh)
-        fresh.size
+        val freshAdvisories = feedItems.filter { it.link !in knownLinks }
+        if (notify) notifyFor(fresh, freshAdvisories)
+        fresh.size + freshAdvisories.size
     }
 
-    private suspend fun notifyFor(fresh: List<Cve>) {
+    private suspend fun notifyFor(fresh: List<Cve>, advisories: List<Advisory>) {
         val terms = dao.terms()
         val interesting = fresh.filter { it.kev || (terms.isNotEmpty() && it.matches(terms)) }
-        if (interesting.isEmpty()) return
+        val matchingAdvisories = advisories.filter { terms.isNotEmpty() && it.matches(terms) }
+        if (interesting.isEmpty() && matchingAdvisories.isEmpty()) return
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "Kritieke CVE's", NotificationManager.IMPORTANCE_HIGH),
         )
         interesting.take(5).forEach { show(manager, it, terms) }
+        matchingAdvisories.take(5).forEach { a ->
+            manager.notify(a.link.hashCode(), buildNotification("${a.source}: ${a.title}", a.summary))
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -70,15 +95,17 @@ class Repository(private val context: Context, private val db: AppDb, private va
             if (cve.kev) add("actief misbruikt")
             if (cve.matches(terms)) add("watchlist")
         }.joinToString(", ")
-        val notification = NotificationCompat.Builder(context, CHANNEL)
+        manager.notify(cve.id.hashCode(), buildNotification("${cve.id} (${cve.severity}) - $tag", cve.description))
+    }
+
+    private fun buildNotification(title: String, text: String) =
+        NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("${cve.id} (${cve.severity}) - $tag")
-            .setContentText(cve.description)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(cve.description))
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
             .build()
-        manager.notify(cve.id.hashCode(), notification)
-    }
 
     companion object {
         const val FETCH_DAYS = 7L
